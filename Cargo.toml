@@ -6,6 +6,7 @@ members = [
     "crates/kit-launcher",
     "crates/kit-dialog",
     "crates/kit-csv",
+    "crates/kit-color",
 ]
 
 [workspace.package]

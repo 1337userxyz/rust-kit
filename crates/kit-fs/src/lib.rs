@@ -352,10 +352,14 @@ mod tests {
         let mapped = auto_map_from(Os::Windows, Os::Linux, win_path);
         assert_eq!(mapped, None);
 
-        // Existierender temporärer Pfad sollte gemappt werden können
+        // Existierender temporärer Pfad sollte auf dem aktuellen OS gemappt werden können
         let tmp = unique_temp_dir("automap");
-        let tmp_win_slashes = tmp.to_string_lossy().replace('/', "\\");
-        let mapped_existing = auto_map_from(Os::Windows, Os::Linux, &tmp_win_slashes);
+        let tmp_flipped = if Os::current().is_windows() {
+            tmp.to_string_lossy().replace('\\', "/")
+        } else {
+            tmp.to_string_lossy().replace('/', "\\")
+        };
+        let mapped_existing = auto_map_from(Os::current(), Os::current(), &tmp_flipped);
         assert_eq!(mapped_existing, Some(tmp.clone()));
         let _ = std::fs::remove_dir_all(&tmp);
     }

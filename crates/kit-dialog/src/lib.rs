@@ -62,6 +62,11 @@ mod linux_preload {
             pkg_pattern: "libx11",
             essential_nix_fallback: false,
         },
+        LibTarget {
+            names: &["libvulkan.so.1", "libvulkan.so"],
+            pkg_pattern: "vulkan-loader",
+            essential_nix_fallback: false,
+        },
     ];
 
     unsafe fn try_dlopen(name: &str) -> bool {
