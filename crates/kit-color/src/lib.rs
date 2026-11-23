@@ -1,7 +1,7 @@
 //! `kit-color`: UI-Framework-freie Farb-Utilities (`Rgba`, Hex-Parsing, WCAG-Kontrast, `ColorCache`)
 //! sowie [`ThemeMode`] (`System | Light | Dark`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 
@@ -292,6 +292,78 @@ impl FromStr for ThemeMode {
 impl fmt::Display for ThemeMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Konkrete Theme-Variante (Hell oder Dunkel) für pro-App Farb-Overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ThemeVariant {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ThemeVariant {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+/// App-spezifische Farb-Überschreibungen für die Default-Themes aus dem Kit.
+///
+/// Jeder Eintrag ordnet einem semantischen Slot-Key (z. B. `"accent"`, `"bg_canvas"`)
+/// einen eigenen Hex-Farbwert (`"#RRGGBB"`) zu. Fehlende Keys nutzen automatisch
+/// den zentral gepflegten Kit-Default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ThemeOverrides {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub light: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub dark: BTreeMap<String, String>,
+}
+
+impl ThemeOverrides {
+    pub fn map_for(&self, variant: ThemeVariant) -> &BTreeMap<String, String> {
+        match variant {
+            ThemeVariant::Light => &self.light,
+            ThemeVariant::Dark => &self.dark,
+        }
+    }
+
+    pub fn map_for_mut(&mut self, variant: ThemeVariant) -> &mut BTreeMap<String, String> {
+        match variant {
+            ThemeVariant::Light => &mut self.light,
+            ThemeVariant::Dark => &mut self.dark,
+        }
+    }
+
+    pub fn get(&self, variant: ThemeVariant, slot: &str) -> Option<&str> {
+        self.map_for(variant).get(slot).map(|s| s.as_str())
+    }
+
+    pub fn is_custom(&self, variant: ThemeVariant, slot: &str) -> bool {
+        self.map_for(variant).contains_key(slot)
+    }
+
+    pub fn set(&mut self, variant: ThemeVariant, slot: impl Into<String>, hex: impl Into<String>) {
+        self.map_for_mut(variant).insert(slot.into(), hex.into());
+    }
+
+    pub fn clear(&mut self, variant: ThemeVariant, slot: &str) {
+        self.map_for_mut(variant).remove(slot);
+    }
+
+    pub fn clear_variant(&mut self, variant: ThemeVariant) {
+        self.map_for_mut(variant).clear();
+    }
+
+    pub fn custom_count(&self, variant: ThemeVariant) -> usize {
+        self.map_for(variant).len()
     }
 }
 
