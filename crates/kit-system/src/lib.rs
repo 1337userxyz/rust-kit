@@ -189,6 +189,75 @@ pub fn format_duration(secs: u64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoragePlacement {
+    /// Genug Platz für Targets + Cargo-Registry auf der RAM-Disk.
+    AllOnRamDisk,
+    /// Platz reicht für Targets, Cargo-Registry sollte lokal bleiben / bereinigt werden.
+    TargetOnlyOnRamDisk,
+    /// RAM-Disk ist knapp — lokale Platte empfohlen.
+    LocalDiskRecommended,
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageEvaluation {
+    pub mount_point: String,
+    pub free_mb: u64,
+    pub total_mb: u64,
+    pub placement: StoragePlacement,
+    pub reason: String,
+}
+
+/// Bewertet anhand der `DiskSnapshot`s, ob RAM-Disk (`R:\` / `/r`) genug Platz für
+/// Build-Targets und Cargo-Registry bietet.
+pub fn evaluate_ramdisk_storage(
+    disks: &[DiskSnapshot],
+    min_target_mb: u64,
+    min_registry_mb: u64,
+) -> Option<StorageEvaluation> {
+    let ramdisk = disks.iter().find(|d| {
+        let mp = d.mount_point.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        mp == "r:" || mp == "/r"
+    })?;
+
+    let free_mb = ramdisk.available_bytes / (1024 * 1024);
+    let total_mb = ramdisk.total_bytes / (1024 * 1024);
+
+    let (placement, reason) = if free_mb >= min_target_mb.saturating_add(min_registry_mb) {
+        (
+            StoragePlacement::AllOnRamDisk,
+            format!(
+                "{} MB frei auf {} — Targets + Cargo-Registry passen locker auf die RAM-Disk.",
+                free_mb, ramdisk.mount_point
+            ),
+        )
+    } else if free_mb >= min_target_mb {
+        (
+            StoragePlacement::TargetOnlyOnRamDisk,
+            format!(
+                "{} MB frei auf {} — für Targets ok, Cargo-Registry besser lokal oder bereinigen.",
+                free_mb, ramdisk.mount_point
+            ),
+        )
+    } else {
+        (
+            StoragePlacement::LocalDiskRecommended,
+            format!(
+                "Nur {} MB frei auf {} (< {} MB) — lokale Platte empfohlen.",
+                free_mb, ramdisk.mount_point, min_target_mb
+            ),
+        )
+    };
+
+    Some(StorageEvaluation {
+        mount_point: ramdisk.mount_point.clone(),
+        free_mb,
+        total_mb,
+        placement,
+        reason,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +275,18 @@ mod tests {
         }
         assert_eq!(hist.cpu.len(), HISTORY_CAPACITY);
         assert_eq!(hist.ram_pct.len(), HISTORY_CAPACITY);
+    }
+
+    #[test]
+    fn test_evaluate_ramdisk_storage() {
+        let disks = vec![DiskSnapshot {
+            name: "RAMDisk".into(),
+            mount_point: "/r".into(),
+            file_system: "tmpfs".into(),
+            total_bytes: 16 * 1024 * 1024 * 1024,
+            available_bytes: 6 * 1024 * 1024 * 1024,
+        }];
+        let eval = evaluate_ramdisk_storage(&disks, 1024, 2048).unwrap();
+        assert_eq!(eval.placement, StoragePlacement::AllOnRamDisk);
     }
 }
