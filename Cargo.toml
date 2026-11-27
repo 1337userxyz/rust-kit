@@ -7,6 +7,7 @@ members = [
     "crates/kit-dialog",
     "crates/kit-csv",
     "crates/kit-color",
+    "crates/kit-system",
 ]
 
 [workspace.package]
@@ -25,3 +26,4 @@ chrono = "0.4"
 rfd = "0.17"
 csv = "1.3"
 encoding_rs = "0.8"
+sysinfo = "0.33"
