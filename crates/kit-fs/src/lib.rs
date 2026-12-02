@@ -9,6 +9,12 @@ use std::path::{Path, PathBuf};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub mod appdirs;
+pub mod configs;
+
+pub use configs::{
+    ConfigResolution, ConfigStore, DEFAULT_REMOTE_CONFIG_DIR, LOCAL_CONFIG_DIR_NAME,
+    SHARED_R_CONFIG_DIR,
+};
 
 /// Fehler bei Dateisystem- oder JSON-Operationen in `kit-fs`.
 #[derive(Debug, thiserror::Error)]
