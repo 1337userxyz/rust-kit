@@ -287,7 +287,7 @@ impl ConfigStore {
     }
 
     /// Gemeinsamer Haupt-Config-Ordner ohne App-Unterordner für projektübergreifende Dateien
-    /// (z. B. `domain.json`, `domains/`):
+    /// (z. B. `domain.json`, `net-atlas.json`):
     /// - Auf Laufwerk `R:`: `R:\configs` (Elternordner von `R:\configs\<app_name>`)
     /// - Auf allen anderen Laufwerken: `<app_dir>/configs` (identisch zu `config_root`)
     pub fn shared_config_root(&self) -> PathBuf {
