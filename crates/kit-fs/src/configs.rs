@@ -25,11 +25,28 @@ use crate::{load_json_or_default, read_to_string_clean, save_json_atomic, KitFsE
 /// Standard-Netzlaufwerkspfad, aus dem fehlende Konfigurationen bei Bedarf kopiert werden.
 pub const DEFAULT_REMOTE_CONFIG_DIR: &str = r"H:\sbetge\configs";
 
+/// Standard-Netzlaufwerk-Basisordner (oberste Ebene mit `configs/`, `data/`, `results/`).
+pub const DEFAULT_REMOTE_ROOT_DIR: &str = r"H:\sbetge";
+
 /// App-übergreifender Konfigurationsordner bei Ausführung auf Laufwerk `R:`.
 pub const SHARED_R_CONFIG_DIR: &str = r"R:\configs";
 
+/// Gemeinsame Basis auf Laufwerk `R:` (oberste Ebene mit `configs/`, `data/`, `results/`).
+pub const SHARED_R_ROOT_DIR: &str = r"R:\";
+
 /// Name des lokalen Konfigurationsordners innerhalb des App-/Projektverzeichnisses.
 pub const LOCAL_CONFIG_DIR_NAME: &str = "configs";
+
+/// Einheitliche Ordnernamen auf oberster Ebene (`<Basis>/configs`, `<Basis>/data`, `<Basis>/results`).
+pub const CONFIGS_DIR_NAME: &str = "configs";
+pub const DATA_DIR_NAME: &str = "data";
+pub const RESULTS_DIR_NAME: &str = "results";
+
+/// Ordnername für rein app-spezifische, domänenunabhängige Dateien im App-Verzeichnis (`<app_dir>/config`).
+pub const APP_CONFIG_DIR_NAME: &str = "config";
+
+/// Standard-Domänenname, falls keine AD-Domäne erkannt wird.
+pub const DEFAULT_DOMAIN_NAME: &str = "default";
 
 /// Ergebnis einer Config-Auflösung über [`ConfigStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -664,6 +681,537 @@ impl ConfigStore {
     }
 }
 
+// ============================================================================
+// Einheitliches Domänen-Schema (`<Basis>/{configs,data,results}/{domain}[/{app}]`)
+// + rein App-spezifische Dateien im App-Verzeichnis (`<app_dir>/config/`)
+// ============================================================================
+
+/// Bereinigt einen Domänennamen für die sichere Verwendung als Ordnername; leer → `"default"`.
+pub fn normalize_domain_name(raw: Option<&str>) -> String {
+    let cleaned = raw
+        .unwrap_or("")
+        .trim()
+        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        DEFAULT_DOMAIN_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Ermittelt die aktive AD-Domäne aus `USERDNSDOMAIN` (Fallback: `"default"`).
+pub fn detect_domain_name() -> String {
+    let env_val = std::env::var("USERDNSDOMAIN").ok();
+    normalize_domain_name(env_val.as_deref())
+}
+
+/// Normalisiert einen Remote-Basisordner: endet der Pfad auf `configs`, `data` oder `results`,
+/// wird der gemeinsame Elternordner (z. B. `H:\sbetge` statt `H:\sbetge\configs`) zurückgegeben.
+pub fn normalize_remote_root(raw: &Path) -> PathBuf {
+    let is_bucket = raw.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.eq_ignore_ascii_case(CONFIGS_DIR_NAME)
+            || n.eq_ignore_ascii_case(DATA_DIR_NAME)
+            || n.eq_ignore_ascii_case(RESULTS_DIR_NAME)
+    });
+    if is_bucket {
+        if let Some(parent) = raw.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    raw.to_path_buf()
+}
+
+/// Löst den gemeinsamen lokalen Basisordner für `configs/`, `data/`, `results/` auf:
+/// - Auf Laufwerk `R:` → `R:\` (`is_shared_r_drive = true`)
+/// - Auf allen anderen Laufwerken (portabel) → `<app_dir>` (`is_shared_r_drive = false`)
+pub fn resolve_base_root(app_dir: &Path) -> (PathBuf, bool) {
+    if is_drive_r(app_dir) {
+        (PathBuf::from(SHARED_R_ROOT_DIR), true)
+    } else {
+        (app_dir.to_path_buf(), false)
+    }
+}
+
+/// Oberste Ordner-Ebene innerhalb von `<Basis>` (`R:\`, `H:\sbetge\`, `<app_dir>\`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DomainBucket {
+    Configs,
+    Data,
+    Results,
+}
+
+impl DomainBucket {
+    pub const fn dir_name(&self) -> &'static str {
+        match self {
+            Self::Configs => CONFIGS_DIR_NAME,
+            Self::Data => DATA_DIR_NAME,
+            Self::Results => RESULTS_DIR_NAME,
+        }
+    }
+}
+
+/// Geltungsbereich innerhalb von `<Basis>/<Bucket>/<Domain>/`:
+/// - `Shared`: direkt unter `<Domain>/` (app-übergreifend, z. B. `domain.json`, `data/<Domain>/csv/`, `results/<Domain>/logodidact/`)
+/// - `App`: unter `<Domain>/<app_name>/` (app- UND domänenspezifisch)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DomainScope {
+    Shared,
+    App,
+}
+
+/// Einheitlicher Pfad- & Sync-Manager für domänenspezifische Dateien (`configs/`, `data/`, `results/`)
+/// und rein app-spezifische Dateien im App-Verzeichnis (`<app_dir>/config/`).
+#[derive(Debug, Clone)]
+pub struct DomainWorkspace {
+    app_name: String,
+    domain: String,
+    app_dir: PathBuf,
+    local_base: PathBuf,
+    remote_base: Option<PathBuf>,
+    is_shared_r_drive: bool,
+}
+
+impl DomainWorkspace {
+    /// Erstellt einen `DomainWorkspace` für die genannte App mit automatisch erkannter AD-Domäne
+    /// (`USERDNSDOMAIN`, Fallback `"default"`), lokaler Basis (`R:\` auf `R:`, sonst `<app_dir>`)
+    /// und Standard-Remote-Basis `H:\sbetge`.
+    pub fn for_app(app_name: impl Into<String>) -> Self {
+        let domain = detect_domain_name();
+        Self::for_app_in_domain(app_name, domain)
+    }
+
+    /// Wie [`Self::for_app`], jedoch mit explizit gewählter Domäne.
+    pub fn for_app_in_domain(app_name: impl Into<String>, domain: impl AsRef<str>) -> Self {
+        let app_dir = detect_app_dir();
+        let (local_base, is_shared_r_drive) = resolve_base_root(&app_dir);
+        Self {
+            app_name: app_name.into(),
+            domain: normalize_domain_name(Some(domain.as_ref())),
+            app_dir,
+            local_base,
+            remote_base: Some(PathBuf::from(DEFAULT_REMOTE_ROOT_DIR)),
+            is_shared_r_drive,
+        }
+    }
+
+    /// Vollständig parametrisierbarer Konstruktor (ideal für Tests und benutzerdefinierte Pfade).
+    pub fn with_paths(
+        app_name: impl Into<String>,
+        domain: impl AsRef<str>,
+        app_dir: impl Into<PathBuf>,
+        local_base: impl Into<PathBuf>,
+        remote_base: Option<PathBuf>,
+    ) -> Self {
+        let local_base = local_base.into();
+        let is_shared_r_drive = is_drive_r(&local_base);
+        let remote_base = remote_base
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| normalize_remote_root(&p));
+        Self {
+            app_name: app_name.into(),
+            domain: normalize_domain_name(Some(domain.as_ref())),
+            app_dir: app_dir.into(),
+            local_base,
+            remote_base,
+            is_shared_r_drive,
+        }
+    }
+
+    pub fn with_domain(mut self, domain: impl AsRef<str>) -> Self {
+        self.domain = normalize_domain_name(Some(domain.as_ref()));
+        self
+    }
+
+    pub fn with_local_base(mut self, base: impl Into<PathBuf>) -> Self {
+        let base = base.into();
+        self.is_shared_r_drive = is_drive_r(&base);
+        self.local_base = base;
+        self
+    }
+
+    /// Setzt die Remote-Basis (normalisiert `H:\sbetge\configs` automatisch auf `H:\sbetge`).
+    /// Ein leerer Pfad deaktiviert das Netzlaufwerk-Fallback.
+    pub fn with_remote_base(mut self, base: impl Into<PathBuf>) -> Self {
+        let p = base.into();
+        self.remote_base = if p.as_os_str().is_empty() {
+            None
+        } else {
+            Some(normalize_remote_root(&p))
+        };
+        self
+    }
+
+    pub fn app_name(&self) -> &str {
+        &self.app_name
+    }
+
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    pub fn app_dir(&self) -> &Path {
+        &self.app_dir
+    }
+
+    pub fn local_base(&self) -> &Path {
+        &self.local_base
+    }
+
+    pub fn remote_base(&self) -> Option<&Path> {
+        self.remote_base.as_deref()
+    }
+
+    pub fn is_shared_r_drive(&self) -> bool {
+        self.is_shared_r_drive
+    }
+
+    /// Rein app-spezifischer, domänenunabhängiger Ordner direkt im App-Verzeichnis (`<app_dir>/config`).
+    /// Dateien hier kommen vom Compiler/Release und werden **nie** von `H:` geladen oder dorthin kopiert.
+    pub fn app_local_config_dir(&self) -> PathBuf {
+        self.app_dir.join(APP_CONFIG_DIR_NAME)
+    }
+
+    /// Pfad zu einer rein app-spezifischen Datei unter `<app_dir>/config/<rel>`.
+    pub fn app_local_config_file(&self, rel: impl AsRef<Path>) -> PathBuf {
+        self.app_local_config_dir().join(rel.as_ref())
+    }
+
+    /// Oberster Bucket-Ordner lokal (`<local_base>/configs`, `<local_base>/data`, `<local_base>/results`).
+    pub fn bucket_base(&self, bucket: DomainBucket) -> PathBuf {
+        self.local_base.join(bucket.dir_name())
+    }
+
+    /// Relativer Pfad eines Buckets + Domäne (+ optional App) ab `<Basis>`.
+    fn relative_dir(&self, bucket: DomainBucket, scope: DomainScope) -> PathBuf {
+        let mut p = PathBuf::from(bucket.dir_name()).join(&self.domain);
+        if scope == DomainScope::App {
+            let clean = self.app_name.trim();
+            if !clean.is_empty() {
+                p = p.join(clean);
+            }
+        }
+        p
+    }
+
+    /// Lokales Verzeichnis für `(bucket, scope)`, z. B. `R:\configs\<domain>\net-atlas`.
+    pub fn local_dir(&self, bucket: DomainBucket, scope: DomainScope) -> PathBuf {
+        self.local_base.join(self.relative_dir(bucket, scope))
+    }
+
+    /// Lokaler Dateipfad unter `(bucket, scope, rel)`.
+    pub fn local_path(
+        &self,
+        bucket: DomainBucket,
+        scope: DomainScope,
+        rel: impl AsRef<Path>,
+    ) -> PathBuf {
+        self.local_dir(bucket, scope).join(rel.as_ref())
+    }
+
+    /// Remote-Verzeichnis für `(bucket, scope)`, z. B. `H:\sbetge\configs\<domain>\net-atlas`.
+    pub fn remote_dir(&self, bucket: DomainBucket, scope: DomainScope) -> Option<PathBuf> {
+        self.remote_base
+            .as_deref()
+            .map(|base| base.join(self.relative_dir(bucket, scope)))
+    }
+
+    /// Remote-Dateipfad unter `(bucket, scope, rel)`.
+    pub fn remote_path(
+        &self,
+        bucket: DomainBucket,
+        scope: DomainScope,
+        rel: impl AsRef<Path>,
+    ) -> Option<PathBuf> {
+        self.remote_dir(bucket, scope)
+            .map(|d| d.join(rel.as_ref()))
+    }
+
+    pub fn shared_configs_dir(&self) -> PathBuf {
+        self.local_dir(DomainBucket::Configs, DomainScope::Shared)
+    }
+
+    pub fn app_configs_dir(&self) -> PathBuf {
+        self.local_dir(DomainBucket::Configs, DomainScope::App)
+    }
+
+    pub fn shared_data_dir(&self) -> PathBuf {
+        self.local_dir(DomainBucket::Data, DomainScope::Shared)
+    }
+
+    pub fn app_data_dir(&self) -> PathBuf {
+        self.local_dir(DomainBucket::Data, DomainScope::App)
+    }
+
+    pub fn shared_results_dir(&self) -> PathBuf {
+        self.local_dir(DomainBucket::Results, DomainScope::Shared)
+    }
+
+    pub fn app_results_dir(&self) -> PathBuf {
+        self.local_dir(DomainBucket::Results, DomainScope::App)
+    }
+
+    pub fn remote_shared_configs_dir(&self) -> Option<PathBuf> {
+        self.remote_dir(DomainBucket::Configs, DomainScope::Shared)
+    }
+
+    pub fn remote_app_configs_dir(&self) -> Option<PathBuf> {
+        self.remote_dir(DomainBucket::Configs, DomainScope::App)
+    }
+
+    pub fn remote_shared_data_dir(&self) -> Option<PathBuf> {
+        self.remote_dir(DomainBucket::Data, DomainScope::Shared)
+    }
+
+    pub fn remote_app_data_dir(&self) -> Option<PathBuf> {
+        self.remote_dir(DomainBucket::Data, DomainScope::App)
+    }
+
+    pub fn remote_shared_results_dir(&self) -> Option<PathBuf> {
+        self.remote_dir(DomainBucket::Results, DomainScope::Shared)
+    }
+
+    pub fn remote_app_results_dir(&self) -> Option<PathBuf> {
+        self.remote_dir(DomainBucket::Results, DomainScope::App)
+    }
+
+    /// Gecachter Erreichbarkeitsstatus der Remote-Basis (`H:\sbetge`), ohne Netzlaufwerk-I/O.
+    pub fn cached_remote_reachable(&self) -> Option<bool> {
+        let remote = self.remote_base.as_deref()?;
+        let guard = global_remote_cache().lock().ok()?;
+        guard.get(&cache_key(remote)).and_then(|c| c.reachable)
+    }
+
+    /// Prüft gecacht, ob die Remote-Basis (`H:\sbetge`) erreichbar ist.
+    pub fn is_remote_reachable_cached(&self) -> bool {
+        let Some(remote) = self.remote_base.as_deref() else {
+            return false;
+        };
+        let rkey = cache_key(remote);
+        if let Ok(guard) = global_remote_cache().lock() {
+            if let Some(cached) = guard.get(&rkey).and_then(|c| c.reachable) {
+                return cached;
+            }
+        }
+        let reachable = remote.is_dir();
+        if let Ok(mut guard) = global_remote_cache().lock() {
+            guard.entry(rkey).or_default().reachable = Some(reachable);
+        }
+        reachable
+    }
+
+    /// Erzwingt eine frische Prüfung der Remote-Basis und leert deren Negativ-Cache.
+    pub fn refresh_remote_reachable(&self) -> bool {
+        let Some(remote) = self.remote_base.as_deref() else {
+            return false;
+        };
+        invalidate_remote_cache(remote);
+        self.is_remote_reachable_cached()
+    }
+
+    /// Stellt eine Datei unter `(bucket, scope, rel)` sicher:
+    /// 1. Liegt sie lokal vor → `Local` (ohne Netzlaufwerk-Anfrage)
+    /// 2. Fehlt sie lokal → einmalig aus `<remote_base>/<bucket>/<domain>[/<app>]/<rel>` kopieren
+    /// 3. Sonst → `Missing(local_path)` (negativ gecacht)
+    pub fn ensure_file(
+        &self,
+        bucket: DomainBucket,
+        scope: DomainScope,
+        rel_path: impl AsRef<Path>,
+    ) -> ConfigResolution {
+        let rel = rel_path.as_ref();
+        let full_rel = self.relative_dir(bucket, scope).join(rel);
+        let local = self.local_base.join(&full_rel);
+
+        if local.is_file() {
+            return ConfigResolution::Local(local);
+        }
+
+        let Some(remote_base) = self.remote_base.as_deref() else {
+            return ConfigResolution::Missing(local);
+        };
+
+        let rkey = cache_key(remote_base);
+        let pkey = rel_cache_key(&full_rel);
+        if let Ok(guard) = global_remote_cache().lock() {
+            if let Some(entry) = guard.get(&rkey) {
+                if entry.reachable == Some(false) || entry.missing_rel_paths.contains(&pkey) {
+                    return ConfigResolution::Missing(local);
+                }
+            }
+        }
+
+        if !self.is_remote_reachable_cached() {
+            return ConfigResolution::Missing(local);
+        }
+
+        let remote_file = remote_base.join(&full_rel);
+        if remote_file.is_file() {
+            if let Some(parent) = local.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&remote_file, &local).is_ok() {
+                return ConfigResolution::CopiedFromRemote(local);
+            }
+        } else if let Ok(mut guard) = global_remote_cache().lock() {
+            guard
+                .entry(rkey)
+                .or_default()
+                .missing_rel_paths
+                .insert(pkey);
+        }
+
+        ConfigResolution::Missing(local)
+    }
+
+    /// Liest eine Textdatei (BOM-bereinigt) aus `(bucket, scope, rel)` mit On-Demand-Fetch von Remote.
+    pub fn read_text_or_fetch(
+        &self,
+        bucket: DomainBucket,
+        scope: DomainScope,
+        rel_path: impl AsRef<Path>,
+    ) -> Option<(String, ConfigResolution)> {
+        let res = self.ensure_file(bucket, scope, rel_path);
+        if !res.exists() {
+            return None;
+        }
+        let text = read_to_string_clean(res.path()).ok()?;
+        Some((text, res))
+    }
+
+    /// Kopiert fehlende Dateien aus `<remote_base>/<bucket>/<domain>[/<app>]/<rel_dir>` nach lokal.
+    pub fn copy_missing_files_from_remote_dir<F>(
+        &self,
+        bucket: DomainBucket,
+        scope: DomainScope,
+        rel_dir: impl AsRef<Path>,
+        mut allow_file: F,
+    ) -> Vec<String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let Some(remote_base) = self.remote_base.as_deref() else {
+            return Vec::new();
+        };
+        if !self.is_remote_reachable_cached() {
+            return Vec::new();
+        }
+        let rel = rel_dir.as_ref();
+        let dir_rel = if rel.as_os_str().is_empty() {
+            self.relative_dir(bucket, scope)
+        } else {
+            self.relative_dir(bucket, scope).join(rel)
+        };
+        let src_dir = remote_base.join(&dir_rel);
+        let dst_dir = self.local_base.join(&dir_rel);
+
+        let Ok(rd) = std::fs::read_dir(&src_dir) else {
+            return Vec::new();
+        };
+        let mut copied = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !allow_file(name) {
+                continue;
+            }
+            let target = dst_dir.join(name);
+            if target.exists() {
+                continue;
+            }
+            if std::fs::create_dir_all(&dst_dir).is_ok() && std::fs::copy(&p, &target).is_ok() {
+                let rel_label = if rel.as_os_str().is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{}/{name}", rel.to_string_lossy().replace('\\', "/"))
+                };
+                copied.push(rel_label);
+            }
+        }
+        copied.sort();
+        copied
+    }
+
+    /// Spiegelt eine einzelne lokale Datei nach `<remote_base>/<bucket>/<domain>[/<app>]/<rel>`
+    /// (nur wenn Remote gecacht erreichbar ist).
+    pub fn mirror_file_to_remote(
+        &self,
+        bucket: DomainBucket,
+        scope: DomainScope,
+        rel_path: impl AsRef<Path>,
+    ) -> bool {
+        let rel = rel_path.as_ref();
+        let full_rel = self.relative_dir(bucket, scope).join(rel);
+        let src = self.local_base.join(&full_rel);
+        if !src.is_file() {
+            return false;
+        }
+        let Some(remote_base) = self.remote_base.as_deref() else {
+            return false;
+        };
+        if !self.is_remote_reachable_cached() {
+            return false;
+        }
+        let dst = remote_base.join(&full_rel);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let ok = std::fs::copy(&src, &dst).is_ok();
+        if ok {
+            let rkey = cache_key(remote_base);
+            let pkey = rel_cache_key(&full_rel);
+            if let Ok(mut guard) = global_remote_cache().lock() {
+                if let Some(entry) = guard.get_mut(&rkey) {
+                    entry.missing_rel_paths.remove(&pkey);
+                }
+            }
+        }
+        ok
+    }
+
+    /// Listet vorhandene Domänen-Ordner unter `<local_base>/configs/` (und optional `<remote_base>/configs/`).
+    /// Ignoriert reine App- oder Backup-Ordner (`_legacy_backup`, `net-atlas`, `admin-workbench`, `domains`).
+    pub fn discover_local_domains(&self) -> Vec<String> {
+        let cfg_base = self.bucket_base(DomainBucket::Configs);
+        let Ok(rd) = std::fs::read_dir(&cfg_base) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('_')
+                || name.eq_ignore_ascii_case("domains")
+                || name.eq_ignore_ascii_case("net-atlas")
+                || name.eq_ignore_ascii_case("admin-workbench")
+            {
+                continue;
+            }
+            // Ein gültiger Domänen-Ordner enthält `domain.json` oder einen App-Unterordner
+            if p.join("domain.json").is_file()
+                || p.join("admin-workbench").is_dir()
+                || p.join("net-atlas").is_dir()
+            {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        names
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,5 +1358,120 @@ mod tests {
         assert!(is_cargo_target_dir(Path::new(r"C:\git\app\target\debug\deps")));
         assert!(!is_cargo_target_dir(Path::new(r"C:\Tools\AdminWorkbench")));
         assert!(!is_cargo_target_dir(Path::new(r"R:\Tools\AdminWorkbench")));
+    }
+
+    #[test]
+    fn domain_workspace_unified_paths_and_remote_fetch() {
+        assert_eq!(
+            normalize_remote_root(Path::new(r"H:\sbetge\configs")),
+            PathBuf::from(r"H:\sbetge")
+        );
+        assert_eq!(
+            normalize_remote_root(Path::new(r"H:\sbetge")),
+            PathBuf::from(r"H:\sbetge")
+        );
+        assert_eq!(normalize_domain_name(None), "default");
+        assert_eq!(normalize_domain_name(Some("  ")), "default");
+        assert_eq!(
+            normalize_domain_name(Some("AD.B-TK-GDKV.LOGODIDACT.NET")),
+            "AD.B-TK-GDKV.LOGODIDACT.NET"
+        );
+
+        let app_dir = unique_temp_dir("dw_app");
+        let local_base = unique_temp_dir("dw_local");
+        let remote_base = unique_temp_dir("dw_remote");
+        let dom = "AD.B-TK-GDKV.LOGODIDACT.NET";
+
+        // Seed remote structure
+        std::fs::create_dir_all(remote_base.join("configs").join(dom).join("net-atlas")).unwrap();
+        std::fs::create_dir_all(remote_base.join("data").join(dom).join("csv")).unwrap();
+        std::fs::create_dir_all(remote_base.join("results").join(dom).join("net-atlas")).unwrap();
+        std::fs::write(
+            remote_base.join("configs").join(dom).join("domain.json"),
+            r#"{"SiteID":"09G18"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            remote_base
+                .join("configs")
+                .join(dom)
+                .join("net-atlas")
+                .join("net-atlas.json"),
+            r#"{"scan_mode":"combined"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            remote_base
+                .join("data")
+                .join(dom)
+                .join("csv")
+                .join("switch_inventory.csv"),
+            "SwitchName;IP\n",
+        )
+        .unwrap();
+        std::fs::write(
+            remote_base
+                .join("results")
+                .join(dom)
+                .join("net-atlas")
+                .join("devices.csv"),
+            "mac\n",
+        )
+        .unwrap();
+
+        let ws = DomainWorkspace::with_paths(
+            "net-atlas",
+            dom,
+            &app_dir,
+            &local_base,
+            Some(remote_base.join("configs")), // auto-normalized to remote_base
+        );
+        assert_eq!(ws.remote_base(), Some(remote_base.as_path()));
+        assert_eq!(ws.app_local_config_dir(), app_dir.join("config"));
+        assert_eq!(
+            ws.shared_configs_dir(),
+            local_base.join("configs").join(dom)
+        );
+        assert_eq!(
+            ws.app_configs_dir(),
+            local_base.join("configs").join(dom).join("net-atlas")
+        );
+        assert_eq!(ws.shared_data_dir(), local_base.join("data").join(dom));
+        assert_eq!(
+            ws.app_data_dir(),
+            local_base.join("data").join(dom).join("net-atlas")
+        );
+        assert_eq!(
+            ws.shared_results_dir(),
+            local_base.join("results").join(dom)
+        );
+        assert_eq!(
+            ws.app_results_dir(),
+            local_base.join("results").join(dom).join("net-atlas")
+        );
+
+        let r1 = ws.ensure_file(DomainBucket::Configs, DomainScope::Shared, "domain.json");
+        assert!(r1.was_copied_from_remote());
+        let r2 = ws.ensure_file(DomainBucket::Configs, DomainScope::App, "net-atlas.json");
+        assert!(r2.was_copied_from_remote());
+        let r3 = ws.ensure_file(
+            DomainBucket::Data,
+            DomainScope::Shared,
+            "csv/switch_inventory.csv",
+        );
+        assert!(r3.was_copied_from_remote());
+        let r4 = ws.ensure_file(DomainBucket::Results, DomainScope::App, "devices.csv");
+        assert!(r4.was_copied_from_remote());
+
+        // Remove remote -> subsequent reads are purely local
+        std::fs::remove_dir_all(&remote_base).unwrap();
+        assert!(matches!(
+            ws.ensure_file(DomainBucket::Configs, DomainScope::Shared, "domain.json"),
+            ConfigResolution::Local(_)
+        ));
+        assert_eq!(ws.discover_local_domains(), vec![dom.to_string()]);
+
+        let _ = std::fs::remove_dir_all(&app_dir);
+        let _ = std::fs::remove_dir_all(&local_base);
     }
 }
