@@ -1196,6 +1196,8 @@ impl DomainWorkspace {
                 || name.eq_ignore_ascii_case("domains")
                 || name.eq_ignore_ascii_case("net-atlas")
                 || name.eq_ignore_ascii_case("admin-workbench")
+                || name.eq_ignore_ascii_case("ccsva")
+                || name.eq_ignore_ascii_case("repoorganizer")
             {
                 continue;
             }
@@ -1203,12 +1205,75 @@ impl DomainWorkspace {
             if p.join("domain.json").is_file()
                 || p.join("admin-workbench").is_dir()
                 || p.join("net-atlas").is_dir()
+                || p.join("ccsva").is_dir()
+                || p.join("repoorganizer").is_dir()
             {
                 names.push(name.to_string());
             }
         }
         names.sort();
         names
+    }
+
+    /// Liest optionale `BackupUncPaths` aus `<local_base>/configs/<domain>/domain.json`.
+    pub fn read_backup_unc_paths(&self) -> Vec<String> {
+        #[cfg(feature = "serde")]
+        {
+            let path = self.shared_configs_dir().join("domain.json");
+            let Ok(raw) = read_to_string_clean(&path) else {
+                return Vec::new();
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return Vec::new();
+            };
+            val.get("BackupUncPaths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(feature = "serde"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Falls `remote_base` (z. B. `H:\sbetge` im Admin-Kontext) nicht existiert, werden
+    /// die `BackupUncPaths` aus der lokalen `domain.json` geprüft und der erste erreichbare
+    /// UNC-Pfad als `remote_base` übernommen.
+    pub fn with_domain_unc_fallback(mut self) -> Self {
+        let primary_ok = self.remote_base.as_deref().is_some_and(Path::is_dir);
+        if !primary_ok {
+            for raw in self.read_backup_unc_paths() {
+                let candidate = normalize_remote_root(Path::new(&raw));
+                if candidate.is_dir() {
+                    self.remote_base = Some(candidate);
+                    break;
+                }
+            }
+        }
+        self
+    }
+
+    /// Stellt `<local_base>/configs/<domain>/domain.json` sicher:
+    /// 1. Lokal vorhanden → direkt zurückgeben.
+    /// 2. Remote vorhanden → kopieren.
+    /// 3. Weder lokal noch Remote vorhanden → saubere Default-`domain.json` lokal anlegen.
+    pub fn ensure_domain_json_default(&self) -> PathBuf {
+        let res = self.ensure_file(DomainBucket::Configs, DomainScope::Shared, "domain.json");
+        let path = res.into_path();
+        if !path.is_file() {
+            let display = self.domain.replace('\\', "\\\\").replace('"', "\\\"");
+            let default_json = format!(
+                "{{\n  \"BackupUncPaths\": [],\n  \"DisplayName\": \"{display}\",\n  \"District\": \"\",\n  \"Network\": {{\n    \"ServerIP\": \"\",\n    \"ValidSubnets\": []\n  }},\n  \"SchoolType\": \"\",\n  \"SiteID\": \"\"\n}}\n"
+            );
+            let _ = crate::write_atomic(&path, default_json.as_bytes());
+        }
+        path
     }
 }
 
@@ -1473,5 +1538,30 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&app_dir);
         let _ = std::fs::remove_dir_all(&local_base);
+    }
+
+    #[test]
+    fn domain_workspace_seeds_default_domain_json_offline() {
+        let app_dir = unique_temp_dir("dw_offline");
+        let missing_remote = app_dir.join("missing_remote");
+        let ws = DomainWorkspace::with_paths(
+            "ccsva",
+            DEFAULT_DOMAIN_NAME,
+            &app_dir,
+            &app_dir,
+            Some(missing_remote),
+        );
+
+        let domain_json = ws.ensure_domain_json_default();
+        assert_eq!(
+            domain_json,
+            app_dir.join("configs").join("default").join("domain.json")
+        );
+        assert!(domain_json.is_file());
+        let text = read_to_string_clean(&domain_json).unwrap();
+        assert!(text.contains("\"BackupUncPaths\""));
+        assert!(text.contains("\"DisplayName\": \"default\""));
+
+        let _ = std::fs::remove_dir_all(&app_dir);
     }
 }
