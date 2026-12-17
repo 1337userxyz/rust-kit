@@ -4,10 +4,52 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
 use chrono::Local;
-use log::{Level, LevelFilter, Log, Metadata, Record, SetLoggerError};
+use log::{Level, Log, Metadata, Record, SetLoggerError};
+
+pub use log::LevelFilter;
+
+/// Interne Grafik-/UI-/Netzwerk-Crates, deren `Info`/`Debug`/`Trace`-Meldungen
+/// standardmäßig ausgeblendet werden (nur `Warn`/`Error` passieren), damit der
+/// In-Memory-Ringpuffer und App-Logdateien übersichtlich bleiben.
+pub const DEFAULT_NOISY_TARGETS: &[&str] = &[
+    "wgpu",
+    "naga",
+    "iced",
+    "cosmic_text",
+    "winit",
+    "sctk",
+    "calloop",
+    "zbus",
+    "hyper",
+    "h2",
+    "rustls",
+    "mio",
+    "fontdb",
+    "resvg",
+    "usvg",
+    "tiny_skia",
+    "arboard",
+    "notify",
+    "polling",
+    "async_io",
+    "reqwest",
+    "ureq",
+    "tungstenite",
+];
+
+fn is_noisy_target(target: &str) -> bool {
+    DEFAULT_NOISY_TARGETS.iter().any(|&prefix| {
+        target == prefix
+            || target
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with("::") || rest.starts_with('_'))
+    })
+}
 
 /// Log-Stufen kompatibel mit Rust `log::Level`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,6 +94,39 @@ pub struct LogEntry {
     pub message: String,
 }
 
+impl LogEntry {
+    /// Formatiert den Eintrag als einzeiligen Text (`[HH:MM:SS.mmm] [LEVEL] target: message`).
+    pub fn format_line(&self) -> String {
+        format!(
+            "[{}] [{}] {}: {}",
+            self.timestamp,
+            self.level.as_str(),
+            self.target,
+            self.message
+        )
+    }
+
+    /// Prüft, ob der Eintrag zur Suchanfrage (case-insensitiv über Target, Nachricht und Level) passt.
+    pub fn matches_query(&self, query_lower: &str) -> bool {
+        if query_lower.is_empty() {
+            return true;
+        }
+        self.message.to_lowercase().contains(query_lower)
+            || self.target.to_lowercase().contains(query_lower)
+            || self.level.as_str().to_lowercase().contains(query_lower)
+    }
+}
+
+/// Zusammenfassung der aktuell im Ringpuffer befindlichen Log-Einträge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogCounts {
+    pub total: usize,
+    pub errors: usize,
+    pub warns: usize,
+    pub infos: usize,
+    pub debugs: usize,
+}
+
 /// Konfigurationsoptionen für die Logger-Initialisierung.
 #[derive(Debug, Clone)]
 pub struct LoggerOptions {
@@ -76,7 +151,9 @@ impl Default for LoggerOptions {
 pub struct AppLogger {
     entries: Arc<Mutex<VecDeque<LogEntry>>>,
     max_entries: usize,
+    log_file_path: Option<PathBuf>,
     log_writer: Mutex<Option<BufWriter<File>>>,
+    filter_noisy_targets: AtomicBool,
 }
 
 impl AppLogger {
@@ -89,6 +166,7 @@ impl AppLogger {
         max_entries: usize,
         truncate_on_init: bool,
     ) -> Self {
+        let mut active_path: Option<PathBuf> = None;
         let writer = log_file.and_then(|path| {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -103,6 +181,7 @@ impl AppLogger {
                 opts.append(true);
             }
             opts.open(&path).ok().map(|file| {
+                active_path = Some(path);
                 let mut bw = BufWriter::new(file);
                 let now = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
                 if truncate_on_init {
@@ -118,8 +197,21 @@ impl AppLogger {
         Self {
             entries: Arc::new(Mutex::new(VecDeque::with_capacity(max_entries))),
             max_entries,
+            log_file_path: active_path,
             log_writer: Mutex::new(writer),
+            filter_noisy_targets: AtomicBool::new(true),
         }
+    }
+
+    /// Pfad zur aktiven Logdatei, sofern Dateiprotokollierung aktiv ist.
+    pub fn log_file_path(&self) -> Option<&Path> {
+        self.log_file_path.as_deref()
+    }
+
+    /// Steuert, ob bekannte laute Render-/Netzwerk-Crates (`wgpu`, `iced`, `hyper`, ...)
+    /// unterhalb von `Warn` automatisch ausgeblendet werden (Standard: `true`).
+    pub fn set_noise_filter(&self, enabled: bool) {
+        self.filter_noisy_targets.store(enabled, Ordering::Relaxed);
     }
 
     /// Fügt einen Log-Eintrag direkt hinzu (thread-safe).
@@ -157,6 +249,38 @@ impl AppLogger {
         }
     }
 
+    /// Anzahl der aktuell im Ringpuffer gespeicherten Einträge.
+    pub fn len(&self) -> usize {
+        self.entries.lock().map(|l| l.len()).unwrap_or(0)
+    }
+
+    /// `true`, wenn der Ringpuffer leer ist.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Zählt Einträge nach Log-Stufe für kompakte UI-Badges.
+    pub fn counts(&self) -> LogCounts {
+        let mut counts = LogCounts::default();
+        if let Ok(lock) = self.entries.lock() {
+            counts.total = lock.len();
+            for e in lock.iter() {
+                match e.level {
+                    LogLevel::Error => counts.errors += 1,
+                    LogLevel::Warn => counts.warns += 1,
+                    LogLevel::Info => counts.infos += 1,
+                    LogLevel::Debug | LogLevel::Trace => counts.debugs += 1,
+                }
+            }
+        }
+        counts
+    }
+
+    /// Liefert den zuletzt geschriebenen Log-Eintrag (z. B. für eine kompakte Statusleiste).
+    pub fn latest_entry(&self) -> Option<LogEntry> {
+        self.entries.lock().ok().and_then(|l| l.back().cloned())
+    }
+
     /// Holt alle Einträge, optional gefiltert nach Mindest-Stufe.
     pub fn get_entries(&self, min_level: Option<LogLevel>) -> Vec<LogEntry> {
         if let Ok(lock) = self.entries.lock() {
@@ -169,11 +293,34 @@ impl AppLogger {
         }
     }
 
+    /// Holt Einträge gefiltert nach optionaler Mindest-Stufe und Suchbegriff (Target/Nachricht/Level).
+    pub fn get_filtered_entries(&self, min_level: Option<LogLevel>, query: &str) -> Vec<LogEntry> {
+        let q = query.trim().to_lowercase();
+        if let Ok(lock) = self.entries.lock() {
+            lock.iter()
+                .filter(|e| min_level.is_none_or(|min| e.level >= min))
+                .filter(|e| e.matches_query(&q))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Formatiert die Log-Einträge als mehrzeiligen String.
     pub fn format_text(&self, min_level: Option<LogLevel>) -> String {
         self.get_entries(min_level)
             .iter()
-            .map(|e| format!("[{}] [{}] {}: {}", e.timestamp, e.level.as_str(), e.target, e.message))
+            .map(LogEntry::format_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Formatiert gefilterte Log-Einträge als mehrzeiligen String.
+    pub fn format_filtered_text(&self, min_level: Option<LogLevel>, query: &str) -> String {
+        self.get_filtered_entries(min_level, query)
+            .iter()
+            .map(LogEntry::format_line)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -187,7 +334,13 @@ impl AppLogger {
 }
 
 impl Log for AppLogger {
-    fn enabled(&self, _metadata: &Metadata) -> bool {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        if self.filter_noisy_targets.load(Ordering::Relaxed)
+            && metadata.level() > Level::Warn
+            && is_noisy_target(metadata.target())
+        {
+            return false;
+        }
         true
     }
 
@@ -243,6 +396,10 @@ pub fn get_logger() -> &'static AppLogger {
     GLOBAL_LOGGER.get_or_init(|| AppLogger::new(None, 1000))
 }
 
+pub fn log_trace(target: &str, msg: &str) {
+    get_logger().add(LogLevel::Trace, target, msg);
+}
+
 pub fn log_info(target: &str, msg: &str) {
     get_logger().add(LogLevel::Info, target, msg);
 }
@@ -287,25 +444,63 @@ mod tests {
         assert_eq!(entries[0].message, "msg 1");
         assert_eq!(entries[2].message, "msg 3");
 
+        let counts = logger.counts();
+        assert_eq!(counts.total, 3);
+        assert_eq!(counts.infos, 1);
+        assert_eq!(counts.warns, 1);
+        assert_eq!(counts.errors, 1);
+        assert_eq!(logger.latest_entry().unwrap().message, "msg 3");
+
         // Filter nach Warn oder höher
         let warn_or_above = logger.get_entries(Some(LogLevel::Warn));
         assert_eq!(warn_or_above.len(), 2);
         assert_eq!(warn_or_above[0].level, LogLevel::Warn);
         assert_eq!(warn_or_above[1].level, LogLevel::Error);
 
+        // Suchfilter
+        let filtered = logger.get_filtered_entries(Some(LogLevel::Info), "t2");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].target, "T2");
+
         let text = logger.format_text(Some(LogLevel::Error));
         assert!(text.contains("[ERROR] T3: msg 3"));
 
         logger.clear();
         assert!(logger.get_entries(None).is_empty());
+        assert!(logger.is_empty());
     }
 
     #[test]
-    fn test_truncate_on_init() {
+    fn test_noisy_target_filter() {
+        let logger = AppLogger::new(None, 10);
+        let wgpu_info = log::Metadata::builder()
+            .level(Level::Info)
+            .target("wgpu_core::device")
+            .build();
+        let wgpu_warn = log::Metadata::builder()
+            .level(Level::Warn)
+            .target("wgpu_core::device")
+            .build();
+        let app_debug = log::Metadata::builder()
+            .level(Level::Debug)
+            .target("net_atlas::app")
+            .build();
+
+        assert!(!logger.enabled(&wgpu_info));
+        assert!(logger.enabled(&wgpu_warn));
+        assert!(logger.enabled(&app_debug));
+
+        logger.set_noise_filter(false);
+        assert!(logger.enabled(&wgpu_info));
+    }
+
+    #[test]
+    fn test_truncate_on_init_and_log_path() {
         let log_path = unique_temp_log("truncate");
         std::fs::write(&log_path, "ALTER_INHALT_DER_WEG_MUSS\n").unwrap();
 
         let logger = AppLogger::with_options(Some(log_path.clone()), 10, true);
+        assert_eq!(logger.log_file_path(), Some(log_path.as_path()));
         logger.add(LogLevel::Info, "App", "Neuer Eintrag");
         logger.flush();
 
