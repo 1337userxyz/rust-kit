@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -151,9 +151,34 @@ impl Default for LoggerOptions {
 pub struct AppLogger {
     entries: Arc<Mutex<VecDeque<LogEntry>>>,
     max_entries: usize,
-    log_file_path: Option<PathBuf>,
-    log_writer: Mutex<Option<BufWriter<File>>>,
+    file_sink: Mutex<Option<(PathBuf, BufWriter<File>)>>,
     filter_noisy_targets: AtomicBool,
+}
+
+fn open_log_writer(path: &PathBuf, truncate: bool) -> Option<BufWriter<File>> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    opts.open(path).ok().map(|file| {
+        let mut bw = BufWriter::new(file);
+        let now = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        if truncate {
+            let _ = writeln!(bw, "=== Session gestartet: {} ===", now);
+        } else {
+            let _ = writeln!(bw, "\n=== Session gestartet: {} ===", now);
+        }
+        let _ = bw.flush();
+        bw
+    })
 }
 
 impl AppLogger {
@@ -166,46 +191,65 @@ impl AppLogger {
         max_entries: usize,
         truncate_on_init: bool,
     ) -> Self {
-        let mut active_path: Option<PathBuf> = None;
-        let writer = log_file.and_then(|path| {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-            }
-            let mut opts = OpenOptions::new();
-            opts.create(true).write(true);
-            if truncate_on_init {
-                opts.truncate(true);
-            } else {
-                opts.append(true);
-            }
-            opts.open(&path).ok().map(|file| {
-                active_path = Some(path);
-                let mut bw = BufWriter::new(file);
-                let now = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-                if truncate_on_init {
-                    let _ = writeln!(bw, "=== Session gestartet: {} ===", now);
-                } else {
-                    let _ = writeln!(bw, "\n=== Session gestartet: {} ===", now);
-                }
-                let _ = bw.flush();
-                bw
-            })
+        let sink = log_file.and_then(|path| {
+            open_log_writer(&path, truncate_on_init).map(|bw| (path, bw))
         });
 
         Self {
             entries: Arc::new(Mutex::new(VecDeque::with_capacity(max_entries))),
             max_entries,
-            log_file_path: active_path,
-            log_writer: Mutex::new(writer),
+            file_sink: Mutex::new(sink),
             filter_noisy_targets: AtomicBool::new(true),
         }
     }
 
+    /// Aktiviert oder deaktiviert die Dateiprotokollierung zur Laufzeit.
+    /// Gibt `true` zurück, wenn die gewünschte Einstellung erfolgreich übernommen wurde.
+    pub fn set_log_file(&self, log_file: Option<PathBuf>, truncate: bool) -> bool {
+        let Ok(mut guard) = self.file_sink.lock() else {
+            return false;
+        };
+        if let Some((_, ref mut old_writer)) = *guard {
+            let _ = old_writer.flush();
+        }
+        match log_file {
+            None => {
+                *guard = None;
+                true
+            }
+            Some(path) => {
+                if !truncate {
+                    if let Some((ref cur_path, _)) = *guard {
+                        if cur_path == &path {
+                            return true;
+                        }
+                    }
+                }
+                if let Some(bw) = open_log_writer(&path, truncate) {
+                    *guard = Some((path, bw));
+                    true
+                } else {
+                    *guard = None;
+                    false
+                }
+            }
+        }
+    }
+
+    /// `true`, wenn aktuell zusätzlich in eine Logdatei geschrieben wird.
+    pub fn is_file_logging_enabled(&self) -> bool {
+        self.file_sink
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
     /// Pfad zur aktiven Logdatei, sofern Dateiprotokollierung aktiv ist.
-    pub fn log_file_path(&self) -> Option<&Path> {
-        self.log_file_path.as_deref()
+    pub fn log_file_path(&self) -> Option<PathBuf> {
+        self.file_sink
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(p, _)| p.clone()))
     }
 
     /// Steuert, ob bekannte laute Render-/Netzwerk-Crates (`wgpu`, `iced`, `hyper`, ...)
@@ -224,8 +268,8 @@ impl AppLogger {
             message: message.to_string(),
         };
 
-        if let Ok(mut writer_guard) = self.log_writer.lock() {
-            if let Some(ref mut writer) = *writer_guard {
+        if let Ok(mut sink_guard) = self.file_sink.lock() {
+            if let Some((_, ref mut writer)) = *sink_guard {
                 let full_ts = now.format("%Y-%m-%d %H:%M:%S%.3f");
                 let _ = writeln!(
                     writer,
@@ -354,8 +398,8 @@ impl Log for AppLogger {
     }
 
     fn flush(&self) {
-        if let Ok(mut writer_guard) = self.log_writer.lock() {
-            if let Some(ref mut writer) = *writer_guard {
+        if let Ok(mut sink_guard) = self.file_sink.lock() {
+            if let Some((_, ref mut writer)) = *sink_guard {
                 let _ = writer.flush();
             }
         }
@@ -500,7 +544,7 @@ mod tests {
         std::fs::write(&log_path, "ALTER_INHALT_DER_WEG_MUSS\n").unwrap();
 
         let logger = AppLogger::with_options(Some(log_path.clone()), 10, true);
-        assert_eq!(logger.log_file_path(), Some(log_path.as_path()));
+        assert_eq!(logger.log_file_path(), Some(log_path.clone()));
         logger.add(LogLevel::Info, "App", "Neuer Eintrag");
         logger.flush();
 
@@ -523,6 +567,32 @@ mod tests {
         let content = std::fs::read_to_string(&log_path).unwrap();
         assert!(content.contains("BESTEHENDER_INHALT"));
         assert!(content.contains("Angehaengt"));
+
+        let _ = std::fs::remove_file(&log_path);
+    }
+
+    #[test]
+    fn test_runtime_toggle_file_logging() {
+        let log_path = unique_temp_log("toggle");
+        let logger = AppLogger::new(None, 10);
+        assert!(!logger.is_file_logging_enabled());
+        assert_eq!(logger.log_file_path(), None);
+
+        logger.add(LogLevel::Info, "App", "Nur im Speicher");
+        assert!(!log_path.exists());
+
+        assert!(logger.set_log_file(Some(log_path.clone()), true));
+        assert!(logger.is_file_logging_enabled());
+        assert_eq!(logger.log_file_path(), Some(log_path.clone()));
+        logger.add(LogLevel::Info, "App", "In Datei geschrieben");
+
+        assert!(logger.set_log_file(None, false));
+        assert!(!logger.is_file_logging_enabled());
+        logger.add(LogLevel::Info, "App", "Wieder nur im Speicher");
+
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("In Datei geschrieben"));
+        assert!(!content.contains("Wieder nur im Speicher"));
 
         let _ = std::fs::remove_file(&log_path);
     }
