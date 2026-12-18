@@ -58,8 +58,12 @@ pub enum DomainScope {
 ///   2. Fehlt auf `R:` → gecacht auf `H:` (`remote_base`) suchen und bei Fund nach `R:` kopieren → `CopiedFromRemote`.
 ///   3. Fehlt auf `R:` und `H:` → einmalig beim Nutzer nachfragen (`NeedsCreateConfirmation`), bevor auf `R:` neu erstellt wird.
 /// - **Wenn Laufwerk `R:` NICHT existiert (`has_r_drive() == false`):**
-///   - Kein Zugriff auf `H:`, keine stille Suche im App-Verzeichnis.
-///   - Sofort pro Datei beim Nutzer nachfragen (`NeedsUserLocation`), mit `app_dir` als Startverzeichnis.
+///   - Keine stille Suche im App-Verzeichnis und kein stilles Kopieren.
+///   - Prüft gecacht, ob die Datei auf `H:` (`remote_base`) vorliegt und liefert `NeedsUserLocation`:
+///     - `remote_source = Some(h_path)`: Nutzer kann die `H:`-Datei direkt verwenden (`UseRemoteDirect`)
+///       oder sie an einen Wunschort (Startordner: `app_dir`) kopieren und die Kopie verwenden (`CopyRemoteTo`).
+///     - `remote_source = None`: Nutzer wählt bestehende Datei (`UseExisting`) oder Speicherort zum
+///       Neuerstellen (`CreateAt`), mit `app_dir` als Startverzeichnis.
 ///   - Getroffene Entscheidungen werden pro Datei für die laufende Session gemerkt.
 #[derive(Debug, Clone)]
 pub struct DomainWorkspace {
@@ -78,7 +82,8 @@ impl DomainWorkspace {
     /// Erstellt einen `DomainWorkspace` für die genannte App mit automatisch erkannter AD-Domäne
     /// (`USERDNSDOMAIN`, Fallback `"default"`):
     /// - Existiert RAM-Laufwerk `R:\` → `local_base = R:\`, `remote_base = Some(H:\sbetge)`
-    /// - Existiert `R:\` nicht → `local_base = app_dir`, `remote_base = None` (Nutzer wird pro Konfig gefragt)
+    /// - Existiert `R:\` nicht → `local_base = app_dir`, `remote_base = Some(H:\sbetge)`
+    ///   (Nutzer wird pro Konfig gefragt; liegt sie auf `H:`, wird direkte Nutzung oder Kopie an Wunschort angeboten)
     pub fn for_app(app_name: impl Into<String>) -> Self {
         let domain = detect_domain_name();
         Self::for_app_in_domain(app_name, domain)
@@ -88,17 +93,12 @@ impl DomainWorkspace {
     pub fn for_app_in_domain(app_name: impl Into<String>, domain: impl AsRef<str>) -> Self {
         let app_dir = detect_app_dir();
         let (local_base, has_r_drive) = resolve_base_root(&app_dir);
-        let remote_base = if has_r_drive {
-            Some(PathBuf::from(DEFAULT_REMOTE_ROOT_DIR))
-        } else {
-            None
-        };
         Self {
             app_name: app_name.into(),
             domain: normalize_domain_name(Some(domain.as_ref())),
             app_dir,
             local_base,
-            remote_base,
+            remote_base: Some(PathBuf::from(DEFAULT_REMOTE_ROOT_DIR)),
             has_r_drive,
             explicit_local_base: false,
             selected_paths: HashMap::new(),
@@ -117,13 +117,9 @@ impl DomainWorkspace {
     ) -> Self {
         let app_dir = app_dir.into();
         let (local_base, has_r_drive) = resolve_base_root_with_r(&app_dir, r_root.as_ref());
-        let remote_base = if has_r_drive {
-            remote_base
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| normalize_remote_root(&p))
-        } else {
-            None
-        };
+        let remote_base = remote_base
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| normalize_remote_root(&p));
         Self {
             app_name: app_name.into(),
             domain: normalize_domain_name(Some(domain.as_ref())),
@@ -179,8 +175,8 @@ impl DomainWorkspace {
     }
 
     /// Setzt den `R:`-Modus explizit (z. B. in Tests oder bei erzwungenem portablen Prompt-Modus).
-    /// Bei `has_r_drive == false` wird der automatische `R:`/`H:`-Lookup deaktiviert, sodass
-    /// [`Self::resolve_file`] direkt den Nutzer fragt (Startordner `app_dir`).
+    /// Bei `has_r_drive == false` wird der automatische `R:`-Lookup deaktiviert, sodass
+    /// [`Self::resolve_file`] den Nutzer pro Datei fragt (inkl. optionalem `H:`-Angebot, Startordner `app_dir`).
     pub fn with_r_drive(mut self, has_r_drive: bool) -> Self {
         self.has_r_drive = has_r_drive;
         if !has_r_drive {
@@ -191,9 +187,6 @@ impl DomainWorkspace {
 
     /// Setzt die Remote-Basis (normalisiert `H:\sbetge\configs` automatisch auf `H:\sbetge`).
     /// Ein leerer Pfad deaktiviert das Netzlaufwerk-Fallback.
-    ///
-    /// Hinweis: Ohne vorhandenes Laufwerk `R:` (und ohne expliziten `with_paths`/`with_local_base`)
-    /// wird `remote_base` bei der automatischen Auflösung **nicht** abgefragt.
     pub fn with_remote_base(mut self, base: impl Into<PathBuf>) -> Self {
         let p = base.into();
         self.remote_base = if p.as_os_str().is_empty() {
@@ -204,9 +197,9 @@ impl DomainWorkspace {
         self
     }
 
-    /// `true`, wenn der automatische `R:` → `H:`-Auflösungspfad aktiv ist.
-    /// Bei `false` (kein Laufwerk `R:` vorhanden) wird `H:` nicht angefragt und der Nutzer
-    /// direkt pro Konfigurationsdatei mit Startpunkt `app_dir` gefragt.
+    /// `true`, wenn der automatische `R:` → `H:`-Kopie-Pfad aktiv ist.
+    /// Bei `false` (kein Laufwerk `R:` vorhanden) wird nichts still geladen/kopiert, sondern der Nutzer
+    /// direkt pro Datei gefragt (mit optionalem `H:`-Angebot und Startpunkt `app_dir`).
     fn uses_r_and_remote_pipeline(&self) -> bool {
         self.has_r_drive || self.explicit_local_base
     }
@@ -273,6 +266,28 @@ impl DomainWorkspace {
     fn file_key(&self, bucket: DomainBucket, scope: DomainScope, rel: &Path) -> String {
         let full_rel = self.relative_dir(bucket, scope).join(rel);
         remote_cache::rel_cache_key(&full_rel)
+    }
+
+    /// Prüft gecacht, ob eine Datei auf dem Netzlaufwerk (`remote_base`) existiert.
+    /// Gibt `(Option<remote_file_path>, remote_checked)` zurück.
+    fn find_remote_file_cached(&self, full_rel: &Path) -> (Option<PathBuf>, bool) {
+        let Some(remote_base) = self.remote_base.as_deref() else {
+            return (None, false);
+        };
+        if remote_cache::is_known_unreachable_or_missing(remote_base, full_rel) {
+            let checked = remote_cache::cached_reachable(remote_base) == Some(true);
+            return (None, checked);
+        }
+        if !self.is_remote_reachable_cached() {
+            return (None, false);
+        }
+        let remote_file = remote_base.join(full_rel);
+        if remote_file.is_file() {
+            (Some(remote_file), true)
+        } else {
+            remote_cache::mark_missing(remote_base, full_rel);
+            (None, true)
+        }
     }
 
     /// Lokales Verzeichnis für `(bucket, scope)`, z. B. `R:\configs\<domain>\net-atlas`.
@@ -376,7 +391,7 @@ impl DomainWorkspace {
     // ------------------------------------------------------------------------
 
     /// Merkt einen vom Nutzer gewählten Dateipfad für genau diese Konfigurationsdatei
-    /// (z. B. nach einem asynchronen Iced-/Dateidialog).
+    /// (z. B. nach einem asynchronen Iced-/Dateidialog oder direkter `H:`-Wahl).
     pub fn register_user_file(
         &mut self,
         bucket: DomainBucket,
@@ -387,6 +402,27 @@ impl DomainWorkspace {
         let key = self.file_key(bucket, scope, rel_path.as_ref());
         self.declined_files.remove(&key);
         self.selected_paths.insert(key, chosen_path.into());
+    }
+
+    /// Kopiert eine auf `H:` gefundene Konfigurationsdatei an einen vom Nutzer gewählten Wunschort
+    /// und merkt die Kopie als aktiven Pfad für diese Datei.
+    pub fn copy_remote_to_user_file(
+        &mut self,
+        bucket: DomainBucket,
+        scope: DomainScope,
+        rel_path: impl AsRef<Path>,
+        remote_source: &Path,
+        target_path: impl Into<PathBuf>,
+    ) -> Result<PathBuf, KitFsError> {
+        let target = target_path.into();
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::copy(remote_source, &target)?;
+        self.register_user_file(bucket, scope, rel_path, target.clone());
+        Ok(target)
     }
 
     /// Erstellt eine Konfigurationsdatei atomar am Zielpfad (z. B. nach Bestätigung in der UI)
@@ -486,8 +522,11 @@ impl DomainWorkspace {
     ///
     /// 1. Wurde für genau diese Datei bereits ein Nutzerpfad registriert und existiert er → [`FileResolution::UserSelected`].
     /// 2. **Wenn kein Laufwerk `R:` vorhanden ist:**
-    ///    - Kein Zugriff auf `H:`, keine stille Suche im App-Verzeichnis.
-    ///    - Sofort [`FileResolution::NeedsUserLocation`] mit `start_dir = app_dir`.
+    ///    - Keine stille Suche im App-Verzeichnis und kein stilles Kopieren.
+    ///    - Prüft gecacht, ob die Datei auf `H:` (`remote_base`) liegt → falls ja, steht ihr Pfad in
+    ///      `LocateConfigRequest::remote_source`, damit der Nutzer sie direkt nutzen oder an einen
+    ///      Wunschort kopieren kann.
+    ///    - Gibt [`FileResolution::NeedsUserLocation`] mit `start_dir = app_dir` zurück.
     /// 3. **Wenn Laufwerk `R:` existiert:**
     ///    - Zuerst auf `R:` suchen → bei Fund [`FileResolution::FoundLocal`] (kein `H:`-Zugriff).
     ///    - Fehlt auf `R:` → gecacht auf `H:` suchen und bei Fund nach `R:` kopieren → [`FileResolution::CopiedFromRemote`]
@@ -511,9 +550,11 @@ impl DomainWorkspace {
 
         let full_rel = self.relative_dir(bucket, scope).join(rel);
 
-        // 2. Kein RAM-Laufwerk R: vorhanden -> sofort den Nutzer fragen (Startpunkt: app_dir),
-        //    NICHT auf H: schauen und NICHT automatisch in app_dir suchen!
+        // 2. Kein RAM-Laufwerk R: vorhanden -> nicht automatisch aus app_dir laden,
+        //    aber gecacht prüfen, ob die Datei auf H: liegt, um direkte Nutzung oder Kopie an
+        //    den Wunschort anzubieten (Startpunkt der Navigation: app_dir).
         if !self.uses_r_and_remote_pipeline() {
+            let (remote_source, _) = self.find_remote_file_cached(&full_rel);
             let suggested_file_name = rel
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -526,6 +567,7 @@ impl DomainWorkspace {
                 start_dir: self.app_dir.clone(),
                 suggested_file_name,
                 suggested_target_path,
+                remote_source,
             });
         }
 
@@ -536,44 +578,28 @@ impl DomainWorkspace {
         }
 
         // 4. Fehlt auf R: -> gecacht auf H: (remote_base) schauen und bei Fund nach R: kopieren
-        let mut remote_checked = false;
-        if let Some(remote_base) = self.remote_base.as_deref() {
-            if !remote_cache::is_known_unreachable_or_missing(remote_base, &full_rel)
-                && self.is_remote_reachable_cached()
-            {
-                remote_checked = true;
-                let remote_file = remote_base.join(&full_rel);
-                if remote_file.is_file() {
-                    if let Some(parent) = local.parent() {
-                        if let Err(err) = std::fs::create_dir_all(parent) {
-                            return FileResolution::CopyFailed {
-                                target_path: local,
-                                source: remote_file,
-                                error: err.to_string(),
-                            };
-                        }
-                    }
-                    match std::fs::copy(&remote_file, &local) {
-                        Ok(_) => {
-                            return FileResolution::CopiedFromRemote {
-                                path: local,
-                                source: remote_file,
-                            };
-                        }
-                        Err(err) => {
-                            return FileResolution::CopyFailed {
-                                target_path: local,
-                                source: remote_file,
-                                error: err.to_string(),
-                            };
-                        }
-                    }
-                } else {
-                    remote_cache::mark_missing(remote_base, &full_rel);
+        let (remote_found, remote_checked) = self.find_remote_file_cached(&full_rel);
+        if let Some(remote_file) = remote_found {
+            if let Some(parent) = local.parent() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    return FileResolution::CopyFailed {
+                        target_path: local,
+                        source: remote_file,
+                        error: err.to_string(),
+                    };
                 }
-            } else if remote_cache::cached_reachable(remote_base) == Some(true) {
-                remote_checked = true;
             }
+            return match std::fs::copy(&remote_file, &local) {
+                Ok(_) => FileResolution::CopiedFromRemote {
+                    path: local,
+                    source: remote_file,
+                },
+                Err(err) => FileResolution::CopyFailed {
+                    target_path: local,
+                    source: remote_file,
+                    error: err.to_string(),
+                },
+            };
         }
 
         // 5. Weder auf R: noch auf H: gefunden -> Nutzer einmal vor Erstellung auf R: fragen
@@ -591,8 +617,8 @@ impl DomainWorkspace {
     ///
     /// - `default_content` wird nur dann ausgewertet, wenn die Datei nach Nutzer-Bestätigung tatsächlich
     ///   neu erstellt werden soll.
-    /// - Lehnt der Nutzer die Erstellung ab (`Skip`), wird dies pro Datei gemerkt, sodass er in derselben
-    ///   Session nicht erneut für diese Datei gefragt wird (bis [`Self::reset_file_decision`] aufgerufen wird).
+    /// - Lehnt der Nutzer die Erstellung/Auswahl ab (`Skip`), wird dies pro Datei gemerkt, sodass er in
+    ///   derselben Session nicht erneut für diese Datei gefragt wird (bis [`Self::reset_file_decision`] aufgerufen wird).
     pub fn resolve_file_with_prompt<F, P>(
         &mut self,
         bucket: DomainBucket,
@@ -668,6 +694,41 @@ impl DomainWorkspace {
                             },
                         }
                     }
+                    LocateConfigDecision::UseRemoteDirect => match req.remote_source {
+                        Some(remote_path) => {
+                            self.register_user_file(bucket, scope, rel, remote_path.clone());
+                            PromptedResolution::UsedRemoteDirect(remote_path)
+                        }
+                        None => PromptedResolution::Error {
+                            path: req.suggested_target_path,
+                            error: "Keine Quelldatei auf dem Netzlaufwerk verfügbar.".into(),
+                        },
+                    },
+                    LocateConfigDecision::CopyRemoteTo(target) => match req.remote_source {
+                        Some(remote_path) => {
+                            match self.copy_remote_to_user_file(
+                                bucket,
+                                scope,
+                                rel,
+                                &remote_path,
+                                &target,
+                            ) {
+                                Ok(path) => PromptedResolution::CopiedFromRemote {
+                                    path,
+                                    source: remote_path,
+                                },
+                                Err(err) => PromptedResolution::Error {
+                                    path: target,
+                                    error: err.to_string(),
+                                },
+                            }
+                        }
+                        None => PromptedResolution::Error {
+                            path: target,
+                            error: "Keine Quelldatei auf dem Netzlaufwerk zum Kopieren verfügbar."
+                                .into(),
+                        },
+                    },
                     LocateConfigDecision::Skip => {
                         self.mark_file_declined(bucket, scope, rel);
                         PromptedResolution::Skipped {
@@ -722,7 +783,7 @@ impl DomainWorkspace {
 
     /// Kompakte, nicht-interaktive Variante von [`Self::resolve_file`] für bestehende Aufrufer:
     /// - Wenn `R:` existiert: prüft `R:` → kopiert bei Bedarf von `H:` → sonst `Missing(r_path)`
-    /// - Wenn `R:` fehlt: prüft gemerkten Nutzerpfad → sonst `Missing(suggested_path)` (kein `H:`-Zugriff)
+    /// - Wenn `R:` fehlt: prüft gemerkten Nutzerpfad → sonst `Missing(suggested_path)` (kein stilles Kopieren)
     pub fn ensure_file(
         &self,
         bucket: DomainBucket,
@@ -1225,19 +1286,29 @@ mod tests {
     }
 
     #[test]
-    fn without_r_never_touches_h_or_auto_reads_app_dir_and_starts_navigation_in_app_dir() {
-        let app_dir = unique_temp_dir("no_r_app");
+    fn without_r_when_h_has_files_offers_direct_use_or_copy_to_custom_location() {
+        let app_dir = unique_temp_dir("no_r_h_offer_app");
         let missing_r = app_dir.join("non_existent_drive_r");
-        let h_root = unique_temp_dir("no_r_h");
+        let h_root = unique_temp_dir("no_r_h_offer_h");
         let dom = "SCHOOL.LOCAL";
 
+        // Auch wenn eine Datei im app_dir liegt, darf sie ohne R: nicht still geladen werden!
         let app_cfg = app_dir.join("configs").join(dom).join("domain.json");
         std::fs::create_dir_all(app_cfg.parent().unwrap()).unwrap();
         std::fs::write(&app_cfg, r#"{"SiteID":"APP"}"#).unwrap();
 
-        let h_cfg = h_root.join("configs").join(dom).join("domain.json");
-        std::fs::create_dir_all(h_cfg.parent().unwrap()).unwrap();
-        std::fs::write(&h_cfg, r#"{"SiteID":"H"}"#).unwrap();
+        // Auf H: liegen zwei Konfig-Dateien
+        let h_domain = h_root.join("configs").join(dom).join("domain.json");
+        std::fs::create_dir_all(h_domain.parent().unwrap()).unwrap();
+        std::fs::write(&h_domain, r#"{"SiteID":"FROM_H_DIRECT"}"#).unwrap();
+
+        let h_app_cfg = h_root
+            .join("configs")
+            .join(dom)
+            .join("net-atlas")
+            .join("net-atlas.json");
+        std::fs::create_dir_all(h_app_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&h_app_cfg, r#"{"scan_mode":"from_h_copy"}"#).unwrap();
 
         let mut ws = DomainWorkspace::for_app_with_r_root(
             "net-atlas",
@@ -1245,22 +1316,115 @@ mod tests {
             &app_dir,
             &missing_r,
             Some(h_root.clone()),
-        )
-        .with_remote_base(h_root.clone());
-
+        );
         assert!(!ws.has_r_drive());
-        assert_eq!(ws.cached_remote_reachable(), None);
+
+        // Non-blocking resolve_file meldet NeedsUserLocation mit remote_source = Some(h_domain)
+        let raw = ws.resolve_file(DomainBucket::Configs, DomainScope::Shared, "domain.json");
+        match raw {
+            FileResolution::NeedsUserLocation(req) => {
+                assert_eq!(req.start_dir, app_dir);
+                assert_eq!(req.remote_source, Some(h_domain.clone()));
+                assert!(req.has_remote_source());
+            }
+            other => panic!("Erwartet NeedsUserLocation mit remote_source, erhalten: {other:?}"),
+        }
+
+        // Datei 1 (domain.json): User wählt direkte Nutzung auf H:
+        // Datei 2 (net-atlas.json): User wählt Kopie an Wunschort & Nutzung der Kopie
+        let custom_copy = app_dir.join("wunschort").join("net-atlas.json");
+        let copy_clone = custom_copy.clone();
+        let app_dir_expected = app_dir.clone();
+
+        let mut prompter = MockPrompter::new(
+            |_| panic!("confirm_create_on_r darf ohne R: nicht aufgerufen werden"),
+            move |req| {
+                assert_eq!(req.start_dir, app_dir_expected);
+                assert!(req.has_remote_source());
+                if req.rel_path == Path::new("domain.json") {
+                    LocateConfigDecision::UseRemoteDirect
+                } else {
+                    LocateConfigDecision::CopyRemoteTo(copy_clone.clone())
+                }
+            },
+        );
+
+        let res1 = ws.resolve_domain_json_with_prompt(&mut prompter);
+        assert_eq!(res1, PromptedResolution::UsedRemoteDirect(h_domain.clone()));
+        assert_eq!(prompter.locate_calls.len(), 1);
+
+        // Zweiter Zugriff auf domain.json nutzt den gemerkten H:-Pfad ohne erneute Rückfrage
+        let res1_again = ws.resolve_domain_json_with_prompt(&mut prompter);
+        assert_eq!(res1_again, PromptedResolution::UserSelected(h_domain.clone()));
+        assert_eq!(prompter.locate_calls.len(), 1);
+
+        // Datei 2 wird von H: an den Wunschort kopiert und als Kopie verwendet
+        let res2 = ws.resolve_file_with_prompt(
+            DomainBucket::Configs,
+            DomainScope::App,
+            "net-atlas.json",
+            || b"{}".to_vec(),
+            &mut prompter,
+        );
+        assert_eq!(
+            res2,
+            PromptedResolution::CopiedFromRemote {
+                path: custom_copy.clone(),
+                source: h_app_cfg,
+            }
+        );
+        assert_eq!(prompter.locate_calls.len(), 2);
+        assert_eq!(
+            read_to_string_clean(&custom_copy).unwrap(),
+            r#"{"scan_mode":"from_h_copy"}"#
+        );
+
+        // Selbst nach Entfernen von H: bleibt die lokale Kopie am Wunschort aktiv
+        std::fs::remove_dir_all(&h_root).unwrap();
+        let res2_again = ws.resolve_file_with_prompt(
+            DomainBucket::Configs,
+            DomainScope::App,
+            "net-atlas.json",
+            || b"{}".to_vec(),
+            &mut prompter,
+        );
+        assert_eq!(res2_again, PromptedResolution::UserSelected(custom_copy));
+        assert_eq!(prompter.locate_calls.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&app_dir);
+    }
+
+    #[test]
+    fn without_r_and_without_h_starts_navigation_in_app_dir_per_file() {
+        let app_dir = unique_temp_dir("no_r_no_h_app");
+        let missing_r = app_dir.join("non_existent_drive_r");
+        let missing_h = app_dir.join("non_existent_drive_h");
+        let dom = "SCHOOL.LOCAL";
+
+        let app_cfg = app_dir.join("configs").join(dom).join("domain.json");
+        std::fs::create_dir_all(app_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&app_cfg, r#"{"SiteID":"APP"}"#).unwrap();
+
+        let mut ws = DomainWorkspace::for_app_with_r_root(
+            "net-atlas",
+            dom,
+            &app_dir,
+            &missing_r,
+            Some(missing_h),
+        );
+        assert!(!ws.has_r_drive());
 
         let raw = ws.resolve_file(DomainBucket::Configs, DomainScope::Shared, "domain.json");
         match raw {
             FileResolution::NeedsUserLocation(req) => {
                 assert_eq!(req.start_dir, app_dir);
+                assert_eq!(req.remote_source, None);
+                assert!(!req.has_remote_source());
                 assert_eq!(req.suggested_file_name, "domain.json");
-                assert_eq!(req.rel_path, PathBuf::from("domain.json"));
             }
-            other => panic!("Erwartet NeedsUserLocation, erhalten: {other:?}"),
+            other => panic!("Erwartet NeedsUserLocation ohne remote_source, erhalten: {other:?}"),
         }
-        assert_eq!(ws.cached_remote_reachable(), None);
+        assert_eq!(ws.cached_remote_reachable(), Some(false));
 
         let custom_existing = app_dir.join("existing_domain.json");
         std::fs::write(&custom_existing, r#"{"SiteID":"USER_PICKED"}"#).unwrap();
@@ -1274,6 +1438,7 @@ mod tests {
             |_| panic!("confirm_create_on_r darf ohne R: nicht aufgerufen werden"),
             move |req| {
                 assert_eq!(req.start_dir, app_dir_expected);
+                assert_eq!(req.remote_source, None);
                 if req.rel_path == Path::new("domain.json") {
                     LocateConfigDecision::UseExisting(existing_clone.clone())
                 } else {
@@ -1287,10 +1452,7 @@ mod tests {
         assert_eq!(prompter.locate_calls.len(), 1);
 
         let res1_cached = ws.resolve_domain_json_with_prompt(&mut prompter);
-        assert_eq!(
-            res1_cached,
-            PromptedResolution::UserSelected(custom_existing.clone())
-        );
+        assert_eq!(res1_cached, PromptedResolution::UserSelected(custom_existing));
         assert_eq!(prompter.locate_calls.len(), 1);
 
         let res2 = ws.resolve_file_with_prompt(
@@ -1307,10 +1469,7 @@ mod tests {
             r#"{"scan_mode":"fast"}"#
         );
 
-        assert_eq!(ws.cached_remote_reachable(), None);
-
         let _ = std::fs::remove_dir_all(&app_dir);
-        let _ = std::fs::remove_dir_all(&h_root);
     }
 
     #[test]

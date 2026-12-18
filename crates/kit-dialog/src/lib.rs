@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub mod config_prompter;
 pub use config_prompter::{
-    pick_create_config_request, pick_existing_config_request, pick_existing_for_r_request,
+    pick_copy_remote_config_request, pick_create_config_request, pick_existing_config_request,
+    pick_existing_for_r_request,
     RfdConfigPrompter,
 };
 

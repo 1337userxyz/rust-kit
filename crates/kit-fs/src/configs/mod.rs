@@ -8,9 +8,13 @@
 //!    - Fehlt sie sowohl auf `R:` als auch auf `H:` → **nicht still anlegen**, sondern den Nutzer einmal fragen,
 //!      ob eine neue Konfig auf `R:` erstellt werden soll (`NeedsCreateConfirmation`).
 //! 2. **Kein Laufwerk `R:` vorhanden:**
-//!    - Kein automatischer Zugriff auf `H:` und kein stilles Suchen/Erstellen.
-//!    - Pro Konfigurationsdatei den Nutzer fragen, wo die Datei liegt oder wo sie erstellt werden soll –
-//!      Startpunkt der Navigation ist dabei immer das App-Verzeichnis (`app_dir`) (`NeedsUserLocation`).
+//!    - Kein stilles Suchen/Laden aus dem App-Verzeichnis und kein stilles Kopieren.
+//!    - Prüft gecacht, ob die Datei auf `H:\sbetge` vorhanden ist:
+//!      - **Auf `H:` vorhanden:** bietet dem Nutzer an, die Datei direkt auf `H:` zu verwenden
+//!        (`UseRemoteDirect`) oder an einen Wunschort (Startpunkt `app_dir`) zu kopieren und die Kopie
+//!        zu nutzen (`CopyRemoteTo`).
+//!      - **Nicht auf `H:` vorhanden:** fragt pro Datei, wo die Konfig liegt (`UseExisting`) oder
+//!        erstellt werden soll (`CreateAt`) – Startpunkt der Navigation ist immer `app_dir`.
 //!    - Getroffene Entscheidungen werden pro Datei für die laufende Session gemerkt.
 
 pub mod domain;
@@ -92,15 +96,12 @@ pub(crate) fn is_cargo_target_dir(dir: &Path) -> bool {
     let is_profile = |s: &str| s == "debug" || s == "release";
     let is_target_root = |s: &str| s == "target" || s == ".cargo-target" || s == "cargo-target";
 
-    // ...\target\release  oder  ...\.cargo-target\debug
     if is_profile(&comps[len - 1]) && is_target_root(&comps[len - 2]) {
         return true;
     }
-    // ...\target\x86_64-pc-windows-msvc\release
     if len >= 3 && is_profile(&comps[len - 1]) && is_target_root(&comps[len - 3]) {
         return true;
     }
-    // ...\target\debug\deps (z. B. während `cargo test`)
     if comps[len - 1] == "deps" && len >= 3 && is_profile(&comps[len - 2]) {
         return true;
     }
