@@ -1,9 +1,11 @@
 //! `kit-fs`: Plattformübergreifende Pfadnormalisierung, App-Verzeichnisse und Dateisystem-Helfer.
 //!
 //! Vereint die ehemaligen Crates `kit-paths` und `kit-appdirs` sowie atomare Schreiboperationen,
-//! Backups, BOM-Bereinigung, Größenberechnung und Zeitformatierung.
+//! Backups, BOM-Bereinigung, Größenberechnung, Zeitformatierung und das einheitliche
+//! Domänen-/Konfigurationsschema (`configs`).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "serde")]
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -12,8 +14,10 @@ pub mod appdirs;
 pub mod configs;
 
 pub use configs::{
-    ConfigResolution, ConfigStore, DEFAULT_REMOTE_CONFIG_DIR, LOCAL_CONFIG_DIR_NAME,
-    SHARED_R_CONFIG_DIR,
+    ConfigPrompter, ConfigResolution, CreateOnRDecision, CreateOnRRequest, DomainBucket,
+    DomainScope, DomainWorkspace, FileResolution, LocateConfigDecision, LocateConfigRequest,
+    PromptedResolution, APP_CONFIG_DIR_NAME, CONFIGS_DIR_NAME, DATA_DIR_NAME, DEFAULT_DOMAIN_NAME,
+    DEFAULT_REMOTE_ROOT_DIR, RESULTS_DIR_NAME, SHARED_R_ROOT_DIR,
 };
 
 /// Fehler bei Dateisystem- oder JSON-Operationen in `kit-fs`.
@@ -92,17 +96,42 @@ pub fn folder_or_parent(path: &Path) -> PathBuf {
     }
 }
 
+/// Prüft zeichenbasiert (UTF-8-sicher), ob `path` mit `prefix` beginnt (Slashes & Groß-/Kleinschreibung
+/// ignoriert) und liefert den verbleibenden Suffix-Slice aus dem Original-String zurück.
+fn strip_path_prefix_ci<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut p_chars = path.char_indices();
+    let mut f_chars = prefix.chars();
+
+    loop {
+        match f_chars.next() {
+            None => {
+                let next_byte = p_chars.next().map(|(idx, _)| idx).unwrap_or(path.len());
+                return Some(&path[next_byte..]);
+            }
+            Some(fc) => {
+                let (_, pc) = p_chars.next()?;
+                let f_norm = if fc == '\\' { '/' } else { fc };
+                let p_norm = if pc == '\\' { '/' } else { pc };
+                if !f_norm.to_lowercase().eq(p_norm.to_lowercase()) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Wendet eine Liste von `PathMapping`s an, um einen Pfad von `os_from` nach `os_to` zu übersetzen.
 pub fn map_from(os_from: Os, os_to: Os, path: &str, maps: &[PathMapping]) -> Option<String> {
+    if os_from == os_to {
+        return None;
+    }
     for m in maps {
         let (from, to) = match (os_from, os_to) {
-            (Os::Windows, Os::Windows) | (Os::Windows, _) => (&m.windows, &m.unix),
-            (_, Os::Windows) => (&m.unix, &m.windows),
+            (Os::Windows, Os::Linux | Os::MacOs) => (&m.windows, &m.unix),
+            (Os::Linux | Os::MacOs, Os::Windows) => (&m.unix, &m.windows),
             _ => continue,
         };
-        let (np, nf) = (norm(path), norm(from));
-        if np.starts_with(&nf) {
-            let rest = &path[from.len()..];
+        if let Some(rest) = strip_path_prefix_ci(path, from) {
             let rest = if os_to == Os::Windows {
                 rest.replace('/', "\\")
             } else {
@@ -175,16 +204,15 @@ pub fn auto_map_from(os_from: Os, os_to: Os, path: &str) -> Option<PathBuf> {
                 } else {
                     return None;
                 }
-            } else if trimmed.starts_with('/') {
-                let mut parts = trimmed[1..].splitn(2, '/');
+            } else {
+                let after_slash = trimmed.strip_prefix('/')?;
+                let mut parts = after_slash.splitn(2, '/');
                 let d = parts.next()?;
                 if d.len() == 1 && d.chars().next()?.is_ascii_alphabetic() {
                     (d.chars().next()?, parts.next().unwrap_or(""))
                 } else {
                     return None;
                 }
-            } else {
-                return None;
             };
 
             let drive_upper = drive_char.to_ascii_uppercase();
@@ -222,18 +250,30 @@ pub fn read_to_string_clean(path: &Path) -> std::io::Result<String> {
     Ok(strip_utf8_bom(&raw).to_string())
 }
 
-/// Schreibt Bytes atomar: erstellt Elternverzeichnisse, schreibt in `.tmp` und benennt atomar um.
+/// Schreibt Bytes atomar: erstellt Elternverzeichnisse, schreibt in eine eindeutige temporäre
+/// Datei im Zielordner und benennt diese atomar um. Bei Fehlern wird die Temp-Datei bereinigt.
 pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
         }
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp_os);
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, path)
+
+    if let Err(err) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Kopiert eine bestehende Datei nach `<datei>.bak`. Gibt `Ok(None)` zurück, falls die Datei nicht existiert.
@@ -296,10 +336,12 @@ pub fn dir_size(path: &Path) -> u64 {
         .sum()
 }
 
-/// Formatierung von Byte-Größen (z. B. `"–"`, `"12 KB"`, `"4.5 MB"`, `"1.25 GB"`).
+/// Formatierung von Byte-Größen (z. B. `"–"`, `"512 B"`, `"12 KB"`, `"4.5 MB"`, `"1.25 GB"`).
 pub fn format_bytes(bytes: u64) -> String {
     if bytes == 0 {
         "–".into()
+    } else if bytes < 1024 {
+        format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
         format!("{} KB", bytes / 1024)
     } else if bytes < 1024 * 1024 * 1024 {
@@ -331,7 +373,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("kit_fs_test_{name}_{nanos}"));
+        let dir = std::env::temp_dir().join(format!(
+            "kit_fs_test_{name}_{}_{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -343,6 +388,7 @@ mod tests {
         let maps = vec![
             PathMapping::new("R:\\", "/r/"),
             PathMapping::new("Z:\\Shared", "/mnt/shared"),
+            PathMapping::new("C:\\Übung\\", "/mnt/uebung/"),
         ];
 
         let unix = map_from(Os::Windows, Os::Linux, "R:\\repos\\test", &maps);
@@ -350,6 +396,13 @@ mod tests {
 
         let win = map_from(Os::Linux, Os::Windows, "/mnt/shared/data.csv", &maps);
         assert_eq!(win, Some("Z:\\Shared\\data.csv".to_string()));
+
+        // Gleiches OS darf nicht nach Unix mappen
+        assert_eq!(map_from(Os::Windows, Os::Windows, "R:\\repos\\test", &maps), None);
+
+        // UTF-8-sicheres Mapping inkl. Umlauten
+        let utf8 = map_from(Os::Windows, Os::Linux, "c:\\übung\\datei.txt", &maps);
+        assert_eq!(utf8, Some("/mnt/uebung/datei.txt".to_string()));
     }
 
     #[test]
@@ -358,7 +411,6 @@ mod tests {
         let mapped = auto_map_from(Os::Windows, Os::Linux, win_path);
         assert_eq!(mapped, None);
 
-        // Existierender temporärer Pfad sollte auf dem aktuellen OS gemappt werden können
         let tmp = unique_temp_dir("automap");
         let tmp_flipped = if Os::current().is_windows() {
             tmp.to_string_lossy().replace('\\', "/")
@@ -390,16 +442,22 @@ mod tests {
         write_atomic(&file, b"v1").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"v1");
 
-        // Backup auf nicht-existierende Datei -> None
         let missing_bak = backup_file(&dir.join("missing.txt")).unwrap();
         assert_eq!(missing_bak, None);
 
-        // Write with backup auf existierende Datei -> .bak mit "v1", Datei mit "v2"
         write_atomic_with_backup(&file, b"v2", true).unwrap();
         let bak_path = dir.join("nested").join("data.txt.bak");
         assert!(bak_path.exists());
         assert_eq!(std::fs::read(&bak_path).unwrap(), b"v1");
         assert_eq!(std::fs::read(&file).unwrap(), b"v2");
+
+        // Keine verwaisten .tmp-Dateien im Verzeichnis
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(dir.join("nested"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -416,7 +474,6 @@ mod tests {
         let dir = unique_temp_dir("json");
         let file = dir.join("cfg.json");
 
-        // Fehlende Datei -> Default
         let loaded: Sample = load_json_or_default(&file);
         assert_eq!(loaded, Sample::default());
 
@@ -434,6 +491,7 @@ mod tests {
     #[test]
     fn test_format_bytes_and_dir_size() {
         assert_eq!(format_bytes(0), "–");
+        assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");

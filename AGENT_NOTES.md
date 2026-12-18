@@ -1,5 +1,15 @@
 # AGENT_NOTES — rust-kit Updates
 
+## Finalisierung: `kit-fs` (`crates/kit-fs`) & `kit-dialog` (`crates/kit-dialog`)
+- **Modulare Struktur in `kit-fs/src/configs/`:** `mod.rs`, `domain.rs`, `resolution.rs`, `remote_cache.rs`. Der ungenutzte Legacy-`ConfigStore` wurde vollständig entfernt; alle Apps nutzen `DomainWorkspace`.
+- **Echte `R:`-Prüfung (`drive_r_exists()`):** `resolve_base_root` / `DomainWorkspace::for_app*` prüfen jetzt, ob Laufwerk `R:\` tatsächlich existiert (nicht mehr nur, ob die `.exe` auf `R:` liegt).
+- **Finaler Pro-Datei-Config-Flow (`DomainWorkspace::resolve_file` & `resolve_file_with_prompt`):**
+  1. **`R:` existiert:** Zuerst auf `R:` suchen (`FoundLocal`) → bei Fehlen gecacht auf `H:\sbetge` suchen und nach `R:` kopieren (`CopiedFromRemote`) → fehlt die Datei auf beiden, erfolgt **keine** stille Erstellung, sondern einmalig `NeedsCreateConfirmation` (über `ConfigPrompter::confirm_create_on_r`).
+  2. **`R:` existiert nicht:** Kein Zugriff auf `H:` und keine automatische Suche im App-Verzeichnis → sofort pro Konfigurationsdatei `NeedsUserLocation` (über `ConfigPrompter::locate_or_create_without_r`) mit `start_dir = app_dir`.
+  3. **Session-Merkliste pro Datei:** `register_user_file`, `create_file_at`, `mark_file_declined`, `reset_file_decision` verhindern Mehrfach-Rückfragen innerhalb einer Session und behandeln jede Konfigurationsdatei einzeln.
+- **`kit-dialog::RfdConfigPrompter`:** Fertige native `rfd`-Implementierung von `ConfigPrompter` sowie `PickRequest`-Builder (`pick_existing_config_request`, `pick_create_config_request`, `pick_existing_for_r_request`) für non-blocking Iced-Apps.
+- **Härtungen in `kit-fs`:** UTF-8-sicheres & Same-OS-korrektes `map_from`, kollisionsfreies `write_atomic` mit Cleanup im Fehlerfall, `format_bytes` für `< 1 KB`, `appdirs::resolve_log_file`, dynamische App-Erkennung in `discover_local_domains`, gecachtes `with_domain_unc_fallback`.
+
 ## Neues Crate: `kit-system` (`crates/kit-system`)
 Plattformübergreifende Live-System- & Hardware-Telemetrie auf Basis von `sysinfo = "0.33"`:
 - `HardwareCollector`: Persistenter Collector für akkurate CPU-% (gesamt & pro Kern), RAM/Swap, Netzwerk-RX/TX-Rate (`bytes/s`) und Laufwerke (`DiskSnapshot`).

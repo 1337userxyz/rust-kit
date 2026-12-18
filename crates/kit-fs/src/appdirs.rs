@@ -117,6 +117,19 @@ impl AppDirs {
         }
         path
     }
+
+    /// Löst eine Log-Datei im System-Log-Ordner auf und erstellt das Verzeichnis bei Bedarf.
+    pub fn resolve_log_file(&self, file_name: &str) -> PathBuf {
+        let path = self
+            .log_dir()
+            .map(|d| d.join(file_name))
+            .unwrap_or_else(|| PathBuf::from(file_name));
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        path
+    }
 }
 
 /// Schneller Zugriff auf das Konfigurationsverzeichnis einer Anwendung.
@@ -134,6 +147,11 @@ pub fn cache_dir(app_name: &str) -> Option<PathBuf> {
     AppDirs::new(app_name).cache_dir()
 }
 
+/// Schneller Zugriff auf das Log-Verzeichnis einer Anwendung.
+pub fn log_dir(app_name: &str) -> Option<PathBuf> {
+    AppDirs::new(app_name).log_dir()
+}
+
 /// Löst eine Konfigurationsdatei für eine Anwendung portabel auf.
 pub fn resolve_config(app_name: &str, file_name: &str) -> PathBuf {
     AppDirs::new(app_name).resolve_config_file(file_name)
@@ -142,6 +160,11 @@ pub fn resolve_config(app_name: &str, file_name: &str) -> PathBuf {
 /// Löst eine Cache-Datei für eine Anwendung auf.
 pub fn resolve_cache(app_name: &str, file_name: &str) -> PathBuf {
     AppDirs::new(app_name).resolve_cache_file(file_name)
+}
+
+/// Löst eine Log-Datei für eine Anwendung auf.
+pub fn resolve_log(app_name: &str, file_name: &str) -> PathBuf {
+    AppDirs::new(app_name).resolve_log_file(file_name)
 }
 
 #[cfg(test)]
@@ -161,9 +184,12 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_config_file_fallback() {
+    fn test_resolve_config_and_log_file_fallback() {
         let dirs = AppDirs::new("testapp");
         let path = dirs.resolve_config_file("non_existent_random_config_123.json");
         assert!(path.to_string_lossy().contains("non_existent_random_config_123.json"));
+
+        let log_path = dirs.resolve_log_file("app.log");
+        assert!(log_path.to_string_lossy().contains("app.log"));
     }
 }

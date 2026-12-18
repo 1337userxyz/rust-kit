@@ -5,6 +5,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub mod config_prompter;
+pub use config_prompter::{
+    pick_create_config_request, pick_existing_config_request, pick_existing_for_r_request,
+    RfdConfigPrompter,
+};
+
 /// Stellt sicher, dass auf Linux/NixOS die benötigten systemweiten Bibliotheken
 /// (insbesondere `libdbus-1.so.3` für Portaldialoge) geladen sind.
 /// Wird automatisch beim Öffnen von Dialogen ausgeführt, kann aber auch
@@ -273,6 +279,15 @@ impl PickRequest {
         let p = hint.as_ref();
         if !p.as_os_str().is_empty() {
             self.start_hint = Some(kit_fs::folder_or_parent(p));
+        }
+        self
+    }
+
+    /// Setzt das Startverzeichnis direkt (ohne über older_or_parent auf den Elternordner zu wechseln).
+    pub fn start_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        let p = dir.into();
+        if !p.as_os_str().is_empty() {
+            self.start_hint = Some(p);
         }
         self
     }
