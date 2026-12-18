@@ -9,6 +9,14 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
+pub mod desktop_registration;
+pub use desktop_registration::{
+    apply_startup_registration, clean_exe_path, extract_exe_from_command,
+    parse_linux_desktop_exec, query_registration_status, register_app, render_linux_desktop_entry,
+    unregister_app, DesktopRegistrationPrefs, DesktopRegistrationSpec, DesktopRegistrationStatus,
+    RegistrationOutcome,
+};
+
 #[cfg(target_os = "windows")]
 fn no_window(cmd: &mut Command) -> &mut Command {
     use std::os::windows::process::CommandExt;

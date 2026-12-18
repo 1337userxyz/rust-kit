@@ -5,5 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = ["serde"]
+serde = ["dep:serde"]
+
 [dependencies]
 kit-fs = { path = "../kit-fs", default-features = false }
+serde = { workspace = true, optional = true }

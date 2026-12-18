@@ -22,3 +22,9 @@ Bereits genutzt von `admin-workbench` (Dashboard-Live-KPIs) und `aw-taskmgr`.
 - Automatischer Rauschfilter für interne Render-/UI-/Netzwerk-Crates (`wgpu`, `naga`, `iced`, `cosmic_text`, `winit`, `hyper`, `rustls`, …): unterhalb von `Warn` werden sie standardmäßig ausgeblendet (über `AppLogger::set_noise_filter(bool)` umschaltbar), sodass `LevelFilter::Debug` im Ringpuffer und in der Logdatei sauber nutzbar bleibt.
 - Neue Abfrage-/UI-Helper auf `AppLogger`: `log_file_path()`, `len()`, `is_empty()`, `counts() -> LogCounts`, `latest_entry()`, `get_filtered_entries(min_level, query)` und `format_filtered_text(min_level, query)`.
 - Zusätzlich `log_trace` und Re-Export von `log::LevelFilter`.
+
+## Erweiterung: `kit-launcher` (`desktop_registration`)
+Einheitlicher Standard für Betriebssystem-Registrierung („Öffnen mit“ / Desktop-Integration) unter Windows (`HKCU\Software\Classes`, ohne Admin-Rechte und ohne Überschreiben bestehender Standard-Apps) und Linux (XDG `.desktop` mit `%F` & `MimeType=` + Icons):
+- `DesktopRegistrationSpec`, `DesktopRegistrationPrefs`, `DesktopRegistrationStatus`, `RegistrationOutcome`
+- `query_registration_status`, `register_app(spec, force_reregister)`, `unregister_app`, `apply_startup_registration`
+- **Standard:** Sowohl `auto_register_on_startup` als auch `auto_reregister_on_path_change` sind per Default `false` (Registrierung ausgeschaltet, Neuregistrierung optional).
